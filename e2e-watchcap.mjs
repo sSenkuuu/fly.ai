@@ -131,8 +131,14 @@ class Page {
     await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
   }
   // Real mouse click on the element an expression finds; false if it is missing or has no size.
+  // Scrolls the element into view first: the talk window's chips row overflows
+  // the 380px width, so the "Watch a token" chip sits off-screen to the right
+  // (run 1: shot 01 shows the row cut off at "Coach mod...") and a CDP click
+  // at its layout coordinates never reaches it. scrollIntoView is instant, the
+  // rect is measured after the scroll, and the click itself stays a real mouse
+  // event — a real user would scroll the row to the chip the same way.
   async clickEl(expr) {
-    const rect = await this.eval(`(() => { const el = ${expr}; if (!el) return null; const r = el.getBoundingClientRect(); if (r.width === 0 || r.height === 0) return null; return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    const rect = await this.eval(`(() => { const el = ${expr}; if (!el) return null; el.scrollIntoView({ behavior: "instant", block: "nearest", inline: "nearest" }); const r = el.getBoundingClientRect(); if (r.width === 0 || r.height === 0) return null; return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     if (!rect) return false;
     await this.click(Math.round(rect.x), Math.round(rect.y));
     return true;
