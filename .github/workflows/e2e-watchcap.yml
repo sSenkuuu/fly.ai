@@ -1,0 +1,108 @@
+# e2e-watchcap.yml — CI recording for PR #102 (watch-list cap, issue #89).
+#
+# Mirrors PR #105's e2e-escape.yml pattern (driver branch ci/e2e-88): the
+# evidence driver lives on this separate CI branch (ci/e2e-89) in the fork, and
+# the PR's app is overlaid from branch flypet-watch-cap-89. The PR branch
+# itself gains nothing from this file. NOTE: #105's original workflow was NOT
+# in the evidence dir — this file is reconstructed from the research plan
+# (fly-ai-102-xvfb-plan.md §6a); if a step differs from #105's, the plan is
+# the authority, not a guessed copy.
+#
+# What runs: the pet app under Xvfb with its feed stubbed by the local
+# stub-server.mjs (VITE_FLYPET_API + VITE_FLYPET_MINER both point at it at
+# BUILD time — Vite bakes import.meta.env.* at build, so the vars must be set
+# here, not at run). e2e-watchcap.mjs drives the real UI over CDP and records
+# three scenes: $50 refused at 5, $300 takes a 6th, $300 refused at 10.
+# Artifact `watch-cap-5-10-15` holds the mp4 + frames + all logs.
+name: e2e-watchcap
+
+on:
+  push:
+    branches: [ci/e2e-89]
+  workflow_dispatch:
+
+jobs:
+  watchcap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: flypet
+    steps:
+      - name: Check out the driver branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Put the PR's app in, keep this branch's driver (same trick as #105).
+      - name: Overlay the PR's app
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch origin flypet-watch-cap-89
+          git checkout FETCH_HEAD -- flypet
+          grep -q "watchMax" flypet/src/logic.ts || (echo "the PR branch did not overlay (no watchMax in flypet/src/logic.ts)" && exit 1)
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y xvfb xdotool ffmpeg libgtk-3-0 libnss3 libasound2t64 libgbm1
+
+      - name: Install app dependencies
+        run: |
+          npm ci
+          # vite needs the linux rollup binary, which npm ci does not install on this runner:
+          # pin it to the rollup version vite actually pulled in.
+          ROLLUP_VER=$(node -p "require('./node_modules/rollup/package.json').version")
+          npm install --no-save "@rollup/rollup-linux-x64-gnu@${ROLLUP_VER}"
+
+      # The stub env vars MUST be set at build time (Vite bakes them in).
+      - name: Build with the stub API
+        run: VITE_FLYPET_API=http://127.0.0.1:8765 VITE_FLYPET_MINER=http://127.0.0.1:8765 npm run build
+
+      - name: Start the stub server
+        run: node ../stub-server.mjs > /tmp/stub.log 2>&1 &
+
+      - name: Start Xvfb and the app
+        run: |
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1280x1024x24 > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          npx electron . --no-sandbox --disable-gpu --remote-debugging-port=9222 > /tmp/app.log 2>&1 &
+          sleep 5
+
+      # The driver exits 1 on any failed assertion; capture its status instead of
+      # failing here so ffmpeg + the artifact upload still run for diagnosis.
+      - name: Drive the app and record
+        run: |
+          set +e
+          node ../e2e-watchcap.mjs > /tmp/driver.log 2>&1
+          echo "DRIVER_EXIT=$?" >> "$GITHUB_ENV"
+          cat /tmp/driver.log
+
+      - name: Build the clip
+        if: always()
+        run: ffmpeg -y -framerate 1 -pattern_type glob -i '/tmp/shots/*.png' -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p" -r 25 /tmp/watchcap.mp4
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-cap-5-10-15
+          path: |
+            /tmp/watchcap.mp4
+            /tmp/shots
+            /tmp/stub.log
+            /tmp/driver.log
+            /tmp/app.log
+            /tmp/xvfb.log
+            ${{ github.workspace }}/settings-log.jsonl
+            ${{ github.workspace }}/scenario.json
+
+      - name: Fail if the driver failed
+        if: env.DRIVER_EXIT != '' && env.DRIVER_EXIT != '0'
+        run: |
+          echo "e2e-watchcap driver exited ${DRIVER_EXIT}; see the driver log in the artifact"
+          exit 1
